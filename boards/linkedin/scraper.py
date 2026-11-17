@@ -1,51 +1,209 @@
-"""LinkedIn job spider built on scrapling's Spider framework.
+"""LinkedIn jobs from LinkedIn's own job-search API, read inside a signed-in page.
 
-Structure verified against the scrapling docs (spiders/sessions.html and
-fetching/stealthy.html): configure_sessions + manager.add, requests routed
-with sid="stealth", and per-request page_action callbacks.
+Since 2026-10-21 `/jobs/search/` redirects to an AI search page (relevance
+order, randomized class names), so job cards can no longer be read from the
+DOM. Each run opens the search page (proving the session) and then, from
+INSIDE that page (real Chrome: its cookies, TLS and headers):
+
+1. Lists the recent window via `voyagerJobsDashJobCards` filtered to
+   `timePostedRange` (default r3600) plus the URL's `keywords`, `geoId`, and
+   `distance`, paged until collected IDs reach the reported total.
+2. Fetches one full posting record (`WebFullJobPosting`) per unseen ID: title,
+   description, company (+ industry and description), location, job type,
+   workplace and listing times.
+
+Request templates live in markup/linkedin/selectors.json ("api"):
+bind-mounted, so a new decoration version is a file edit, not a rebuild.
 """
 
 import asyncio
+import json
 import random
 import re
-from datetime import datetime, timedelta
+import time
+from datetime import datetime
+from urllib.parse import parse_qs, quote, urlsplit
 
-from scrapling import Selector
 from scrapling.fetchers import AsyncStealthySession
 from scrapling.spiders import Request, Response, Spider
 
 from core import blocklist, db, markup, telegram
 from core.browser import patch_no_load_wait
 
-_MAX_START = 75
-_PAGE_SIZE = 25
-_DETAIL_TIMEOUT = 8_000
+_SIGNED_OUT_PATHS = ("/login", "/checkpoint", "/authwall", "/security-verification", "/uas/login")
+_CARD_URN = re.compile(r"^urn:li:fsd_jobPostingCard:\((\d+),")
+_GIVE_UP_DETAIL_MINUTES = 45
+_MAX_WINDOW_PAGES = 10
+_MAX_DETAILS_PER_RUN = 40
+_COUNT_AHEAD_MAX = 5
+_PROBE_SORT = ("sortBy:List(DD)", "sortBy:List(R)")
+_API_TIMEOUT_MS = 15_000
 
-_TIME_DELTAS = {
-    "minute": lambda v: timedelta(minutes=v),
-    "hour": lambda v: timedelta(hours=v),
-    "day": lambda v: timedelta(days=v),
-    "week": lambda v: timedelta(weeks=v),
-    "month": lambda v: timedelta(days=v * 30),
-}
+_FETCH_JS = """async ([url, csrf, timeoutMs]) => {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, {credentials: 'include', signal: ctrl.signal, headers: {
+      'csrf-token': csrf, 'x-restli-protocol-version': '2.0.0',
+      'accept': 'application/vnd.linkedin.normalized+json+2.1', 'x-li-lang': 'en_US'}});
+    return {status: r.status, url: r.url, body: await r.text()};
+  } catch (e) {
+    return {status: 0, url: '', body: String((e && e.name) || e)};
+  } finally {
+    clearTimeout(timer);
+  }
+}"""
 
 
-def _parse_linkedin_time(time_str: str) -> str:
-    if not time_str:
-        return datetime.now().strftime("%Y-%m-%d %H:%M")
-    match = re.search(r"(\d+)\s+(minute|hour|day|week|month)", time_str)
-    if not match:
-        return datetime.now().strftime("%Y-%m-%d %H:%M")
-    value, unit = int(match.group(1)), match.group(2)
-    return (datetime.now() - _TIME_DELTAS[unit](value)).strftime("%Y-%m-%d %H:%M")
+class ApiShapeError(ValueError):
+    """A 200 response without the fields we rely on: LinkedIn changed the API."""
 
 
-def _text(sel: Selector, css: str, separator: str = "") -> str:
-    el = sel.css(css).first
-    if not el:
-        return ""
-    text = el.get_all_text(separator=separator) if separator else el.get_all_text()
-    return (text or "").strip()
+def _wall(ms) -> str | None:
+    """Epoch milliseconds -> local wall time (the posted_at format), else None."""
+    try:
+        return datetime.fromtimestamp(int(ms) / 1000).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _text(value) -> str:
+    """A voyager TextViewModel's text (or a plain string), stripped."""
+    if isinstance(value, dict):
+        value = value.get("text")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _search_filters(url: str, default_window: str = "r3600") -> dict:
+    """Extract keywords, geoId, distance, and f_TPR from a LinkedIn search URL."""
+    query = parse_qs(urlsplit(url).query)
+    keywords = (query.get("keywords") or [""])[0].strip()
+    keywords_part = f"keywords:{quote(keywords, safe='')}," if keywords else ""
+    return {
+        "keywords_part": keywords_part,
+        "geo_id": (query.get("geoId") or ["106155005"])[0],
+        "distance": (query.get("distance") or ["25"])[0],
+        "window": (query.get("f_TPR") or [default_window])[0],
+    }
+
+
+def _parse_cards(body) -> dict:
+    """One job-cards page -> {"total", "ids", "unidentified", "cards"}."""
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict):
+        raise ApiShapeError("the response has no data object")
+    paging, elements = data.get("paging"), data.get("elements")
+    total = paging.get("total") if isinstance(paging, dict) else None
+    if not isinstance(total, int) or not isinstance(elements, list):
+        raise ApiShapeError(
+            "expected data.paging.total and data.elements; data has keys "
+            + ", ".join(sorted(map(str, data))[:12])
+        )
+    ids, urns, unidentified = [], {}, 0
+    for element in elements:
+        union = element.get("jobCardUnion") if isinstance(element, dict) else None
+        urn = union.get("*jobPostingCard") if isinstance(union, dict) else None
+        match = _CARD_URN.match(urn or "")
+        if not match:
+            unidentified += 1
+            continue
+        ids.append(match.group(1))
+        urns[urn] = match.group(1)
+    cards: dict[str, dict] = {}
+    reposted: dict[str, bool] = {}
+    for entity in body.get("included") or []:
+        if not isinstance(entity, dict):
+            continue
+        urn = str(entity.get("entityUrn") or "")
+        if urn in urns:
+            card = cards.setdefault(urns[urn], {})
+            card["title"] = _text(entity.get("jobPostingTitle")) or _text(entity.get("title"))
+            card["company"] = _text(entity.get("primaryDescription"))
+            card["location"] = _text(entity.get("secondaryDescription"))
+            for item in entity.get("footerItems") or []:
+                if isinstance(item, dict) and item.get("type") == "LISTED_DATE" and _wall(item.get("timeAt")):
+                    card["listed_ms"] = int(item["timeAt"])
+                    card["listed_at"] = _wall(item["timeAt"])
+        elif urn.startswith("urn:li:fsd_jobPosting:") and isinstance(entity.get("repostedJob"), bool):
+            reposted[urn.rsplit(":", 1)[1]] = entity["repostedJob"]
+    for job_id, flag in reposted.items():
+        if job_id in cards:
+            cards[job_id]["reposted"] = flag
+    return {"total": total, "ids": ids, "unidentified": unidentified, "cards": cards}
+
+
+def _job_from_posting(body, job_id: str, card: dict) -> tuple[dict | None, str]:
+    """A full posting record (WebFullJobPosting) -> (job, problem)."""
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict) or not data:
+        return None, "the record has no data object"
+    record_id = str(data.get("jobPostingId") or str(data.get("entityUrn") or "").rsplit(":", 1)[-1])
+    if record_id != str(job_id):
+        return None, f"the record is for job {record_id or '?'}, not {job_id}"
+    description = data.get("description")
+    description = description.get("text") if isinstance(description, dict) else None
+    title = data.get("title") if isinstance(data.get("title"), str) else ""
+    if not (title or "").strip() or not (description or "").strip():
+        return None, (
+            f"title present={bool((title or '').strip())}, description present="
+            f"{bool((description or '').strip())}; record keys: {', '.join(sorted(data)[:15])}"
+        )
+    included = {e.get("entityUrn"): e for e in body.get("included") or [] if isinstance(e, dict)}
+    details = data.get("companyDetails") if isinstance(data.get("companyDetails"), dict) else {}
+    company = included.get(details.get("company") or details.get("*companyResolutionResult")) or {}
+    names = [included.get(urn, {}).get("localizedName") for urn in data.get("workplaceTypes") or []]
+    employment = included.get(data.get("employmentStatus")) or {}
+    industries = [str(name) for name in company.get("industries") or [] if name]
+    extra = {
+        "detail_source": "jobs_api",
+        "detail_location": data.get("formattedLocation") or card.get("location") or "",
+        "workplace": ", ".join(dict.fromkeys(name for name in names if name)),
+        "job_type": data.get("formattedEmploymentStatus") or employment.get("localizedName") or "",
+        "company_industry": ", ".join(industries),
+        "company_description": re.sub(r"\s+", " ", str(company.get("description") or "")).strip(),
+        "original_listed_at": _wall(data.get("originalListedAt")),
+        "linkedin_reposted": card.get("reposted"),
+        "linkedin_state": data.get("jobState"),
+    }
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    job = {
+        "source": "linkedin",
+        "external_id": str(job_id),
+        "title": title.strip(),
+        "company": (company.get("name") or details.get("companyName") or card.get("company") or "").strip(),
+        "posted_at": _wall(data.get("listedAt")) or card.get("listed_at") or now_str,
+        "description": description.strip(),
+        "link": f"https://www.linkedin.com/jobs/view/{job_id}/",
+        "extra": {key: value for key, value in extra.items() if value not in (None, "")},
+        "scraped_at": now_str,
+    }
+    return job, ""
+
+
+def _job_from_card(job_id: str, card: dict, reason: str) -> dict:
+    """Fallback job built from its list card alone when posting fetch fails."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    return {
+        "source": "linkedin",
+        "external_id": str(job_id),
+        "title": card.get("title") or "",
+        "company": card.get("company") or "",
+        "posted_at": card.get("listed_at") or now_str,
+        "description": "",
+        "link": f"https://www.linkedin.com/jobs/view/{job_id}/",
+        "extra": {
+            key: value
+            for key, value in {
+                "detail_source": "cards_api",
+                "detail_status": "fetch_failed",
+                "detail_error": reason[:200],
+                "detail_location": card.get("location"),
+                "linkedin_reposted": card.get("reposted"),
+            }.items()
+            if value not in (None, "")
+        },
+        "scraped_at": now_str,
+    }
 
 
 class LinkedInJobSpider(Spider):
@@ -62,16 +220,18 @@ class LinkedInJobSpider(Spider):
         **kwargs,
     ):
         self.sel = selectors
+        self.api = selectors["api"]
         self.cdp_url = cdp_url
         self.url = url
         self.query_name = query_name
         self.seen_ids = seen_ids if seen_ids is not None else db.load_seen_ids("linkedin")
+        self.query_name = query_name
 
         self._page_jobs: list[dict] = []
-        self._repeat_found: bool = False
         self._login_redirect: bool = False
         self._new_count: int = 0
         self._blocked_names: list[str] = []
+        self._csrf = ""
 
         super().__init__(*args, **kwargs)
 
@@ -80,11 +240,17 @@ class LinkedInJobSpider(Spider):
             "stealth",
             AsyncStealthySession(
                 cdp_url=self.cdp_url,
-                disable_resources=True,
-                timeout=15_000,
-                page_setup=patch_no_load_wait,
+                # disable_resources=False: page.route() disables Chrome's HTTP cache.
+                disable_resources=False,
+                timeout=30_000,
+                retries=2,
+                retry_delay=2,
+                page_setup=self.setup_search_page,
             ),
         )
+
+    async def setup_search_page(self, page):
+        await patch_no_load_wait(page)
 
     async def start_requests(self):
         clean_url = re.sub(r"[?&]currentJobId=[^&]+", "", self.url)
@@ -94,169 +260,212 @@ class LinkedInJobSpider(Spider):
             clean_url,
             callback=self.parse,
             sid="stealth",
-            page_action=self.deep_scan_page,
+            page_action=self.scan_window,
         )
 
-    async def deep_scan_page(self, page):
-        self._page_jobs = []
-        found_at_least_one_duplicate = False
-
+    async def _signed_out(self, page) -> bool:
+        if any(part in urlsplit(page.url or "").path.lower() for part in _SIGNED_OUT_PATHS):
+            return True
         try:
-            await page.wait_for_selector(
-                self.sel["search"]["job_card"], timeout=10_000
-            )
+            cookies = await page.context.cookies("https://www.linkedin.com")
+        except Exception:
+            return True
+        return not any(c.get("name") == "li_at" and c.get("value") for c in cookies)
 
-            pane = page.locator(self.sel["search"]["results_list"]).first
-            if await pane.count() > 0:
-                for _ in range(3):
-                    await pane.evaluate("el => el.scrollTop += 1500")
-                    await asyncio.sleep(0.3)
-        except Exception as e:
-            print(f"[warn] Card list wait: {e}")
-            self._repeat_found = True
+    async def _csrf_token(self, page) -> str:
+        try:
+            cookies = await page.context.cookies("https://www.linkedin.com")
+        except Exception:
+            return ""
+        return next((str(c.get("value") or "").strip('"') for c in cookies if c.get("name") == "JSESSIONID"), "")
+
+    async def _api(self, page, url: str) -> tuple[int, dict | None, str]:
+        problem = ""
+        for attempt in range(2):
             try:
-                html = await page.content()
-                markup.save_snapshot("linkedin", "search_empty", html)
+                result = await page.evaluate(_FETCH_JS, [url, self._csrf, _API_TIMEOUT_MS])
+            except Exception as exc:
+                result, problem = {"status": 0, "url": "", "body": ""}, type(exc).__name__
+            status = int(result.get("status") or 0)
+            if any(part in urlsplit(result.get("url") or "").path.lower() for part in _SIGNED_OUT_PATHS):
+                return 401, None, "redirected to sign-in/checkpoint"
+            if status == 200:
+                try:
+                    return 200, json.loads(result.get("body") or ""), ""
+                except ValueError:
+                    return 200, None, "the response is not JSON"
+            if status == 403 and "CSRF" in str(result.get("body") or "") and not attempt:
+                self._csrf = await self._csrf_token(page)
+                continue
+            problem = problem or (f"HTTP {status}" if status else str(result.get("body") or "no response")[:80])
+            if (status and status < 500) or attempt:
+                return status, None, problem
+            await asyncio.sleep(2)
+            problem = ""
+        return 0, None, problem
+
+    def _cards_url(self, start: int) -> str:
+        filters = _search_filters(self.url, default_window=self.api.get("window", "r3600"))
+        return self.api["cards_url"].format(
+            start=start,
+            count=self.api.get("page_size", 25),
+            **filters,
+        )
+
+    async def scan_window(self, page):
+        self._page_jobs = []
+        if await self._signed_out(page):
+            self._login_redirect = True
+            print(f"[linkedin] Signed out on search page ({urlsplit(page.url or '').path})")
+            try:
+                markup.save_snapshot("linkedin", "search_redirect", await page.content())
             except Exception:
                 pass
             return
 
-        cards = await page.locator(self.sel["search"]["job_card"]).all()
+        self._csrf = await self._csrf_token(page)
+        if not self._csrf:
+            print("[linkedin] Missing JSESSIONID cookie for API CSRF token.")
+            telegram.notify_failure(
+                "LinkedIn API CSRF missing",
+                "Signed-in page has no JSESSIONID cookie.",
+            )
+            return
 
-        jobs_to_scrape_now = []
-        for card in cards:
-            job_id = await card.get_attribute(self.sel["search"]["job_id_attr"])
-            if not job_id:
-                continue
+        window = await self._list_window(page)
+        if window is None:
+            return
+        ids, cards = window
+        new = [key for key in ids if key not in self.seen_ids]
+        print(f"[linkedin] Window: {len(ids)} job(s), {len(new)} new.")
+        if new:
+            await self._fetch_new(page, new, cards)
 
-            if str(job_id) in self.seen_ids:
-                found_at_least_one_duplicate = True
-            else:
-                jobs_to_scrape_now.append((card, job_id))
-
-        print(
-            f"[info] Found {len(jobs_to_scrape_now)} new jobs and"
-            f" {len(cards) - len(jobs_to_scrape_now)} old jobs on this page."
-        )
-
-        for card, job_id in jobs_to_scrape_now:
-            job = await self._scrape_card(card, job_id)
-            if job:
-                self._page_jobs.append(job)
-                self.seen_ids.add(str(job_id))
-
-        if found_at_least_one_duplicate:
-            print("[stop] Duplicate detected on this page — no next page.")
-            self._repeat_found = True
-
-        if not jobs_to_scrape_now:
-            self._repeat_found = True
-
-        # Suspicious empty page or login redirect -> keep markup for debugging
-        if (not jobs_to_scrape_now and len(cards) == 0) or self._login_redirect:
-            html = await page.content()
-            kind = "search_redirect" if self._login_redirect else "search_empty"
-            markup.save_snapshot("linkedin", kind, html)
-
-    async def _scrape_card(self, card, job_id: str) -> dict | None:
-        try:
-            title_el = card.locator(
-                "a.job-card-container__link strong, a.job-card-list__title strong, .job-card-list__title strong"
-            ).first
-            if await title_el.count() > 0:
-                title = (await title_el.text_content()).strip()
-            else:
-                raw_text = await card.inner_text()
-                lines = [l.strip() for l in raw_text.split("\n") if l.strip()]
-                title = lines[0] if lines else ""
-
-            comp_el = card.locator(
-                ".job-card-container__primary-description, .job-card-container__company-name, .artdeco-entity-lockup__subtitle"
-            ).first
-            company = (await comp_el.text_content()).strip() if await comp_el.count() > 0 else ""
-
-            if not title:
+    async def _list_window(self, page) -> tuple[list[str], dict] | None:
+        ids: list[str] = []
+        cards: dict[str, dict] = {}
+        served: list[int] = []
+        repeated: list[str] = []
+        total, calls = None, 0
+        size = int(self.api.get("page_size", 25))
+        for start in range(0, size * _MAX_WINDOW_PAGES, size):
+            if calls:
+                await asyncio.sleep(random.uniform(0.3, 0.8))
+            status, body, problem = await self._api(page, self._cards_url(start))
+            calls += 1
+            if status == 401:
+                self._login_redirect = True
+                print(f"[linkedin] Job list answered 401 ({problem}).")
                 return None
+            if body is None:
+                print(f"[linkedin] Job list request (start={start}) failed: {problem}")
+                telegram.notify_failure(
+                    "LinkedIn job list API failed",
+                    f"URL: {self.url}\nstart={start}: {problem}",
+                )
+                return None
+            try:
+                parsed = _parse_cards(body)
+            except ApiShapeError as exc:
+                print(f"[linkedin] Job list API changed: {exc}")
+                telegram.notify_failure(
+                    "LinkedIn job list API changed",
+                    f"{exc}. Update api.cards_url in markup/linkedin/selectors.json.",
+                )
+                return None
+            total = parsed["total"] if total is None else total
+            fresh = [key for key in parsed["ids"] if key not in cards]
+            served.append(len(parsed["ids"]))
+            repeated += [key for key in parsed["ids"] if key in cards]
+            for key in parsed["ids"]:
+                cards.setdefault(key, {}).update(parsed["cards"].get(key, {}))
+            ids += fresh
+            if not parsed["ids"] or len(ids) >= total:
+                break
 
-            print(f"  [ok] {title[:45]} ({company[:20]})")
-            return {
-                "source": "linkedin",
-                "external_id": str(job_id),
-                "title": title,
-                "company": company,
-                "posted_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                "description": title,
-                "link": f"https://www.linkedin.com/jobs/view/{job_id}/",
-                "extra": {
-                    "search_url": self.url,
-                    "query_name": self.query_name,
-                },
-                "scraped_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            }
-        except Exception as e:
-            print(f"[error] Job {job_id}: {e}")
-            return None
+        if total is not None and 0 < total - len(ids) <= _COUNT_AHEAD_MAX and not repeated and served and served[-1] < size:
+            await asyncio.sleep(random.uniform(0.3, 0.8))
+            await self._probe(page, ids, cards)
+        return ids, cards
+
+    async def _probe(self, page, ids: list[str], cards: dict):
+        url = self._cards_url(0)
+        if _PROBE_SORT[0] not in url:
+            return
+        status, body, _ = await self._api(page, url.replace(*_PROBE_SORT))
+        if body is None:
+            return
+        try:
+            parsed = _parse_cards(body)
+        except ApiShapeError:
+            return
+        found = list(dict.fromkeys(key for key in parsed["ids"] if key not in cards))
+        for key in found:
+            cards[key] = parsed["cards"].get(key, {})
+        ids += found
+
+    async def _fetch_new(self, page, new: list[str], cards: dict):
+        new = sorted(new, key=lambda key: cards.get(key, {}).get("listed_ms") or 0)
+        batch = new[:_MAX_DETAILS_PER_RUN]
+        failures, shape_problems, stop = {}, {}, ""
+        for job_id in batch:
+            card = cards.get(job_id, {})
+            if not stop:
+                await asyncio.sleep(random.uniform(0.5, 1.2))
+                status, body, problem = await self._api(page, self.api["posting_url"].format(job_id=job_id))
+                if status == 401:
+                    self._login_redirect = True
+                    break
+                if status == 404:
+                    continue
+                if body is not None:
+                    job, problem = _job_from_posting(body, job_id, card)
+                    if job is None:
+                        shape_problems[job_id] = problem
+                        if card.get("title"):
+                            self._persist_job(_job_from_card(job_id, card, "record unusable: " + problem))
+                        continue
+                    if job["extra"].get("linkedin_state", "LISTED") != "LISTED":
+                        continue
+                    self._persist_job(job)
+                    continue
+                failures[job_id] = problem
+                if status in (403, 429):
+                    stop = problem
+            listed = card.get("listed_ms")
+            if card.get("title") and (not listed or time.time() * 1000 - listed >= _GIVE_UP_DETAIL_MINUTES * 60_000):
+                self._persist_job(_job_from_card(job_id, card, failures.get(job_id) or stop or "not fetched"))
+
+        if shape_problems:
+            telegram.notify_failure(
+                "LinkedIn posting API changed",
+                "; ".join(f"{k}: {v}" for k, v in list(shape_problems.items())[:2]),
+            )
+
+    def _persist_job(self, job: dict):
+        self.seen_ids.add(job["external_id"])
+        if blocklist.is_blocked(job["source"], job.get("company") or ""):
+            db.mark_seen(job["source"], job["external_id"])
+            self._blocked_names.append(job.get("company") or "?")
+            return
+        db.save_job(job)
+        self._page_jobs.append(job)
+        self._new_count += 1
+        print(f"  [ok] {job['title'][:45]} ({job.get('company', '')[:20]})")
 
     async def parse(self, response: Response):
         for job in self._page_jobs:
             yield job
-
-        # Persist + notify this page's jobs immediately so earlier pages
-        # are not lost if a later page hangs.
-        for job in self._page_jobs:
-            if blocklist.is_blocked(job["source"], job.get("company") or ""):
-                db.mark_seen(job["source"], job["external_id"])
-                self._blocked_names.append(job.get("company") or "?")
-                continue
-            db.save_job(job)
-            self._new_count += 1
-
-        if self._page_jobs:
+        if self._new_count:
             sent = telegram.notify_jobs(db.get_unnotified("linkedin"))
             if sent:
                 print(f"[linkedin] Notified {sent} job(s)")
-        else:
-            print(f"[linkedin] No new jobs on page {response.url}, stopping pagination.")
-            return
-
-        if self._repeat_found or self._login_redirect:
-            return
-
-        match = re.search(r"start=(\d+)", response.url)
-        start_val = int(match.group(1)) if match else 0
-        next_start = start_val + _PAGE_SIZE
-
-        if next_start >= _MAX_START:
-            return
-
-        next_url = (
-            re.sub(r"start=\d+", f"start={next_start}", response.url)
-            if "start=" in response.url
-            else response.url + f"&start={next_start}"
-        )
-        print(f"[page] \u2192 page {next_start // _PAGE_SIZE + 1}")
-        yield Request(
-            next_url,
-            callback=self.parse,
-            sid="stealth",
-            page_action=self.deep_scan_page,
-        )
 
 
-def scrape(
-    selectors: dict,
-    cdp_url: str,
-    url: str,
-    seen_ids: set | None = None,
-    query_name: str = "",
-) -> dict:
+def scrape(selectors: dict, cdp_url: str, url: str, seen_ids: set | None = None, query_name: str = "") -> dict:
     """Run the spider. Returns {'items': [...], 'login_redirect': bool, 'new_count': int, 'blocked_names': list}."""
     spider = LinkedInJobSpider(
-        selectors=selectors,
-        cdp_url=cdp_url,
-        url=url,
-        seen_ids=seen_ids,
-        query_name=query_name,
+        selectors=selectors, cdp_url=cdp_url, url=url, seen_ids=seen_ids, query_name=query_name
     )
     result = spider.start()
     items = list(result.items)
