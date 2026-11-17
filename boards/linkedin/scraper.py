@@ -209,12 +209,22 @@ def _job_from_card(job_id: str, card: dict, reason: str) -> dict:
 class LinkedInJobSpider(Spider):
     name = "linkedin_job_spider"
 
-    def __init__(self, selectors: dict, cdp_url: str, url: str, seen_ids: set | None = None, *args, **kwargs):
+    def __init__(
+        self,
+        selectors: dict,
+        cdp_url: str,
+        url: str,
+        seen_ids: set | None = None,
+        query_name: str = "",
+        *args,
+        **kwargs,
+    ):
         self.sel = selectors
         self.api = selectors["api"]
         self.cdp_url = cdp_url
         self.url = url
         self.seen_ids = seen_ids if seen_ids is not None else db.load_seen_ids("linkedin")
+        self.query_name = query_name
 
         self._page_jobs: list[dict] = []
         self._login_redirect: bool = False
@@ -451,9 +461,11 @@ class LinkedInJobSpider(Spider):
                 print(f"[linkedin] Notified {sent} job(s)")
 
 
-def scrape(selectors: dict, cdp_url: str, url: str, seen_ids: set | None = None) -> dict:
+def scrape(selectors: dict, cdp_url: str, url: str, seen_ids: set | None = None, query_name: str = "") -> dict:
     """Run the spider. Returns {'items': [...], 'login_redirect': bool, 'new_count': int, 'blocked_names': list}."""
-    spider = LinkedInJobSpider(selectors=selectors, cdp_url=cdp_url, url=url, seen_ids=seen_ids)
+    spider = LinkedInJobSpider(
+        selectors=selectors, cdp_url=cdp_url, url=url, seen_ids=seen_ids, query_name=query_name
+    )
     result = spider.start()
     items = list(result.items)
     print(
