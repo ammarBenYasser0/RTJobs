@@ -144,11 +144,11 @@ Notable: `LINKEDIN_ENABLED` (currently `True` in `.env`), `INDEED_ENABLED`
 (now `True` in `.env`), `WORKABLE_ENABLED`, `TANQEEB_ENABLED`, `HEADLESS`,
 `DATA_DIR`, `MARKUP_DIR`, `CHROME_DEBUG_PORT=9222`,
 `CHECKPOINT_WAIT_SECONDS`, `MAX_LOGIN_RETRIES`,
-`LINKEDIN_SEARCH_URL` / `LINKEDIN_SEARCH_URLS` (string or JSON array),
-`WUZZUF_SEARCH_URL` / `WUZZUF_SEARCH_URLS` (string or JSON array),
-`INDEED_SEARCH_URL` / `INDEED_SEARCH_URLS` (string or JSON array),
-`WORKABLE_SEARCH_URL` / `WORKABLE_SEARCH_URLS` (string or JSON array),
-`TANQEEB_SEARCH_URL` / `TANQEEB_SEARCH_URLS` (string or JSON array),
+`LINKEDIN_SEARCH_URL` / `LINKEDIN_SEARCH_URLS` (string, JSON array of strings, or JSON array of `{"url": "...", "name": "..."}`),
+`WUZZUF_SEARCH_URL` / `WUZZUF_SEARCH_URLS` (string, JSON array of strings, or JSON array of `{"url": "...", "name": "..."}`),
+`INDEED_SEARCH_URL` / `INDEED_SEARCH_URLS` (string, JSON array of strings, or JSON array of `{"url": "...", "name": "..."}`),
+`WORKABLE_SEARCH_URL` / `WORKABLE_SEARCH_URLS` (string, JSON array of strings, or JSON array of `{"url": "...", "name": "..."}`),
+`TANQEEB_SEARCH_URL` / `TANQEEB_SEARCH_URLS` (string, JSON array of strings, or JSON array of `{"url": "...", "name": "..."}`),
 `*_PROFILE_DIR`, `TZ` (compose: `${TZ:-Africa/Cairo}`).
 
 ## Current state / how things were last verified

@@ -117,9 +117,12 @@ class LinkedInBoard(JobBoard):
             total_new = 0
             seen_ids = db.load_seen_ids(self.name)
 
-            for url in LINKEDIN_SEARCH_URLS:
-                print(f"[linkedin] Starting scrape for URL: {url}")
-                run_id = db.start_run(self.name, url=url)
+            for query in LINKEDIN_SEARCH_URLS:
+                url_str = query.url if hasattr(query, "url") else str(query)
+                name_str = query.name if hasattr(query, "name") else ""
+                log_suffix = f" ({name_str})" if name_str else ""
+                print(f"[linkedin] Starting scrape for URL: {url_str}{log_suffix}")
+                run_id = db.start_run(self.name, url=url_str, query_name=name_str)
                 old_handler = None
                 if hasattr(signal, "SIGALRM"):
                     old_handler = signal.signal(signal.SIGALRM, _timeout_handler)
@@ -129,7 +132,8 @@ class LinkedInBoard(JobBoard):
                     result = scraper.scrape(
                         self.selectors,
                         cdp_url=cdp,
-                        url=url,
+                        url=url_str,
+                        query_name=name_str,
                         seen_ids=seen_ids,
                     )
 

@@ -249,10 +249,20 @@ def _extract_jobs(html, selectors, seen_ids, entities: dict | None = None) -> tu
 class WuzzufJobSpider(Spider):
     name = "wuzzuf_job_spider"
 
-    def __init__(self, selectors: dict, cdp_url: str, url: str, seen_ids: set | None = None, *args, **kwargs):
+    def __init__(
+        self,
+        selectors: dict,
+        cdp_url: str,
+        url: str,
+        seen_ids: set | None = None,
+        query_name: str = "",
+        *args,
+        **kwargs,
+    ):
         self.sel = selectors
         self.cdp_url = cdp_url
         self.url = url
+        self.query_name = query_name
         self.seen_ids = seen_ids if seen_ids is not None else db.load_seen_ids("wuzzuf")
         self._page_jobs: list[dict] = []
         self._repeat_found: bool = False
@@ -296,7 +306,10 @@ class WuzzufJobSpider(Spider):
         jobs, found_duplicate = _extract_jobs(
             html, self.sel, self.seen_ids, entities
         )
-
+        for job in jobs:
+            job.setdefault("extra", {})["search_url"] = self.url
+            if self.query_name:
+                job["extra"]["query_name"] = self.query_name
         self._page_jobs = jobs
         for job in jobs:
             self.seen_ids.add(job["external_id"])
@@ -358,9 +371,21 @@ class WuzzufJobSpider(Spider):
         )
 
 
-def scrape(selectors: dict, cdp_url: str, url: str, seen_ids: set | None = None) -> dict:
+def scrape(
+    selectors: dict,
+    cdp_url: str,
+    url: str,
+    seen_ids: set | None = None,
+    query_name: str = "",
+) -> dict:
     """Run the spider and return results including incremental counts."""
-    spider = WuzzufJobSpider(selectors=selectors, cdp_url=cdp_url, url=url, seen_ids=seen_ids)
+    spider = WuzzufJobSpider(
+        selectors=selectors,
+        cdp_url=cdp_url,
+        url=url,
+        seen_ids=seen_ids,
+        query_name=query_name,
+    )
     result = spider.start()
     items = list(result.items)
     print(

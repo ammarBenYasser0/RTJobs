@@ -8,37 +8,26 @@ echo "=== RTJobs Status ==="
 echo ""
 
 echo "[1/3] Scraper Runs (Last 24 Hours):"
-docker compose run --quiet --rm scraper python -c "
+docker compose run -T --quiet --rm scraper python << 'EOF'
 import sqlite3
 import urllib.parse
 from datetime import datetime, timedelta
 
-def format_label(source: str, url: str) -> str:
-    if not url:
-        return source.capitalize()
-    try:
-        parsed = urllib.parse.urlparse(url)
-        params = urllib.parse.parse_qs(parsed.query)
-        loc = None
-        if 'location' in params and params['location'][0].strip():
-            loc = params['location'][0].strip()
-        elif 'l' in params and params['l'][0].strip():
-            loc = params['l'][0].strip()
-        elif parsed.netloc.startswith(('sa.', 'saudi.')):
-            loc = 'Saudi Arabia'
-        elif parsed.netloc.startswith(('eg.', 'egypt.')):
-            loc = 'Egypt'
-        elif 'workable.com' in parsed.netloc:
-            parts = [p for p in parsed.path.split('/') if p]
-            if len(parts) >= 2 and parts[0] == 'search':
-                loc = parts[1].replace('-', ' ').title()
+try:
+    from core.labels import format_label
+except ImportError:
+    LINKEDIN_GEO_MAP = {
+        '106155005': 'Egypt',
+        '100459316': 'Saudi Arabia',
+        '91000007': 'EMEA',
+        '102713980': 'United Arab Emirates',
+        '103644278': 'United States',
+        '102890719': 'Netherlands',
+        '101165590': 'United Kingdom',
+        '101282230': 'Germany',
+    }
 
-        kw = None
-        if 'keywords' in params and params['keywords'][0].strip():
-            kw = params['keywords'][0].strip()
-        elif 'q' in params and params['q'][0].strip():
-            kw = params['q'][0].strip()
-
+    def format_label(source: str, url: str, query_name: str = "") -> str:
         source_map = {
             'linkedin': 'LinkedIn',
             'wuzzuf': 'Wuzzuf',
@@ -47,18 +36,55 @@ def format_label(source: str, url: str) -> str:
             'tanqeeb': 'Tanqeeb',
         }
         source_name = source_map.get(source.lower(), source.title())
-        details = []
-        if loc:
-            details.append(loc.title() if loc.lower() != 'emea' else 'EMEA')
-        if kw and not loc:
-            clean_kw = kw.replace('developer', '').replace('Developer', '').strip()
-            details.append(clean_kw.title() if clean_kw else kw.title())
+        if query_name and str(query_name).strip():
+            return str(query_name).strip()
+        if not url:
+            return source_name
+        try:
+            parsed = urllib.parse.urlparse(url)
+            params = urllib.parse.parse_qs(parsed.query)
+            loc = None
+            if 'location' in params and params['location'][0].strip():
+                loc = params['location'][0].strip()
+            elif 'geoId' in params and params['geoId'][0].strip():
+                geo_id = params['geoId'][0].strip()
+                loc = LINKEDIN_GEO_MAP.get(geo_id, geo_id)
+            elif 'l' in params and params['l'][0].strip():
+                loc = params['l'][0].strip()
+            elif parsed.netloc.startswith(('sa.', 'saudi.')):
+                loc = 'Saudi Arabia'
+            elif parsed.netloc.startswith(('eg.', 'egypt.')):
+                loc = 'Egypt'
+            elif 'workable.com' in parsed.netloc:
+                parts = [p for p in parsed.path.split('/') if p]
+                if len(parts) >= 2 and parts[0] == 'search':
+                    loc = parts[1].replace('-', ' ').title()
 
-        if details:
-            return f'{source_name} ({\", \".join(details)})'
-        return source_name
-    except Exception:
-        return source.capitalize()
+            kw = None
+            if 'keywords' in params and params['keywords'][0].strip():
+                kw = params['keywords'][0].strip()
+            elif 'q' in params and params['q'][0].strip():
+                kw = params['q'][0].strip()
+
+            details = []
+            if loc:
+                if loc.lower() == 'emea':
+                    details.append('EMEA')
+                elif loc.lower() == 'uae':
+                    details.append('UAE')
+                elif loc.lower() == 'usa':
+                    details.append('USA')
+                else:
+                    details.append(loc.title())
+            if kw and not loc:
+                clean_kw = kw.replace('developer', '').replace('Developer', '').strip()
+                details.append(clean_kw.title() if clean_kw else kw.title())
+
+            if details:
+                return f"{source_name} ({', '.join(details)})"
+            return source_name
+        except Exception:
+            return source.capitalize()
 
 def format_time(ts_str: str) -> str:
     if not ts_str:
@@ -77,37 +103,54 @@ try:
         c.execute("ALTER TABLE runs ADD COLUMN url TEXT")
     except Exception:
         pass
+    try:
+        c.execute("ALTER TABLE runs ADD COLUMN query_name TEXT")
+    except Exception:
+        pass
 
     cutoff = (datetime.now() - timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S')
 
     runs = c.execute(
-        'SELECT source, url, status, jobs_found, error, started_at, finished_at '
+        'SELECT source, url, query_name, status, jobs_found, error, started_at, finished_at '
         'FROM runs WHERE started_at >= ? ORDER BY id DESC LIMIT 50',
         (cutoff,)
     ).fetchall()
 
     if not runs:
         runs = c.execute(
-            'SELECT source, url, status, jobs_found, error, started_at, finished_at '
+            'SELECT source, url, query_name, status, jobs_found, error, started_at, finished_at '
             'FROM runs ORDER BY id DESC LIMIT 50'
         ).fetchall()
         if runs:
             print('(No runs in last 24h — showing latest 50 runs)')
 
-    print(f'{"TARGET / QUERY":<30} | {"STATUS":<10} | {"JOBS":<5} | {"STARTED":<23} | ERROR')
-    print('-' * 88)
+    rows = []
     for r in runs:
-        label = format_label(r['source'], r['url'])
-        error_msg = r['error'] if r['error'] else '-'
+        q_name = r['query_name'] if 'query_name' in r.keys() and r['query_name'] else ''
+        label = format_label(r['source'], r['url'], query_name=q_name)
+        status = str(r['status'] or '-')
+        jobs = str(r['jobs_found'] if r['jobs_found'] is not None else 0)
         started_time = format_time(r['started_at'])
-        print(f'{label:<30} | {r["status"]:<10} | {str(r["jobs_found"]):<5} | {started_time:<23} | {error_msg}')
+        error_msg = str(r['error']) if r['error'] else '-'
+        rows.append((label, status, jobs, started_time, error_msg))
+
+    w_target = max([len("TARGET / QUERY"), 30] + [len(row[0]) for row in rows])
+    w_status = max([len("STATUS"), 10] + [len(row[1]) for row in rows])
+    w_jobs = max([len("JOBS"), 5] + [len(row[2]) for row in rows])
+    w_started = max([len("STARTED"), 23] + [len(row[3]) for row in rows])
+
+    header = f'{"TARGET / QUERY":<{w_target}} | {"STATUS":<{w_status}} | {"JOBS":<{w_jobs}} | {"STARTED":<{w_started}} | ERROR'
+    print(header)
+    print("-" * len(header))
+    for row in rows:
+        print(f'{row[0]:<{w_target}} | {row[1]:<{w_status}} | {row[2]:<{w_jobs}} | {row[3]:<{w_started}} | {row[4]}')
 except Exception as e:
     print(f'Error reading DB runs: {e}')
-"
+EOF
 
 echo ""
 echo "[2/3] Jobs Found & Notified per Platform (Today & Total):"
-docker compose run --quiet --rm scraper python -c "
+docker compose run -T --quiet --rm scraper python << 'EOF'
 import sqlite3
 from datetime import datetime
 
@@ -128,7 +171,7 @@ try:
         print('No jobs found in database yet.')
 except Exception as e:
     print(f'Error reading DB jobs: {e}')
-"
+EOF
 
 echo ""
 echo "[3/3] Checking Container Health:"

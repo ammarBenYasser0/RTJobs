@@ -178,12 +178,14 @@ class WorkableJobSpider(Spider):
         cdp_url: str,
         url: str,
         seen_ids: set | None = None,
+        query_name: str = "",
         *args,
         **kwargs,
     ):
         self.sel = selectors  # unused stub, kept for JobBoard parity
         self.cdp_url = cdp_url
         self.url = url
+        self.query_name = query_name
         self.seen_ids = seen_ids if seen_ids is not None else db.load_seen_ids("workable")
 
         self._page_jobs: list[dict] = []
@@ -222,6 +224,10 @@ class WorkableJobSpider(Spider):
             return
 
         jobs, seen, blob_missing = _extract_jobs(html, self.seen_ids)
+        for job in jobs:
+            job.setdefault("extra", {})["search_url"] = self.url
+            if self.query_name:
+                job["extra"]["query_name"] = self.query_name
         self._page_jobs = jobs
         for job in jobs:
             self.seen_ids.add(job["external_id"])
@@ -251,11 +257,19 @@ class WorkableJobSpider(Spider):
 
 
 def scrape(
-    selectors: dict, cdp_url: str, url: str, seen_ids: set | None = None
+    selectors: dict,
+    cdp_url: str,
+    url: str,
+    seen_ids: set | None = None,
+    query_name: str = "",
 ) -> dict:
     """Run the spider and return results including incremental counts."""
     spider = WorkableJobSpider(
-        selectors=selectors, cdp_url=cdp_url, url=url, seen_ids=seen_ids
+        selectors=selectors,
+        cdp_url=cdp_url,
+        url=url,
+        seen_ids=seen_ids,
+        query_name=query_name,
     )
     result = spider.start()
     items = list(result.items)

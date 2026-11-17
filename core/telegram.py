@@ -9,6 +9,7 @@ import requests
 
 from config import TELEGRAM_CHAT_ID, TELEGRAM_FAILURE_CHAT_ID, TELEGRAM_TOKEN
 from core import db
+from core.labels import format_label
 
 _API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
@@ -85,9 +86,19 @@ def notify_jobs(pending: list) -> int:
                 f" — {escape_md(extra.get('hiring_manager_role') or '')}"
             )
 
+        source = job["source"] if "source" in job.keys() else ""
+        source_label = format_label(
+            source,
+            extra.get("search_url") or "",
+            extra=extra,
+            query_name=extra.get("query_name") or "",
+        )
+        from_line = f"🌐 From: \\[{escape_md(source_label)}\\]\n"
+
         text = (
             f"🆕 *{escape_md(job['title'])}*\n"
             f"🏢 {escape_md(job['company'])}\n"
+            f"{from_line}"
             f"🕐 Posted {escape_md(job['posted_at'])}"
             f"{mgr}\n\n"
             f"[View]({job['link']})"

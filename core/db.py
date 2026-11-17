@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     source      TEXT NOT NULL,
     url         TEXT,
+    query_name  TEXT,
     status      TEXT NOT NULL,
     jobs_found  INTEGER DEFAULT 0,
     error       TEXT,
@@ -53,8 +54,9 @@ def now_str() -> str:
 
 
 @contextmanager
-def get_db(path: str = DB_PATH):
-    conn = sqlite3.connect(path, timeout=30)
+def get_db(path: str | None = None):
+    p = path if path is not None else DB_PATH
+    conn = sqlite3.connect(p, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -68,6 +70,10 @@ def init_db():
         conn.executescript(_SCHEMA)
         try:
             conn.execute("ALTER TABLE runs ADD COLUMN url TEXT")
+        except sqlite3.OperationalError:
+            pass  # column already exists
+        try:
+            conn.execute("ALTER TABLE runs ADD COLUMN query_name TEXT")
         except sqlite3.OperationalError:
             pass  # column already exists
 
@@ -161,11 +167,11 @@ def mark_notified(job_id: int):
 # ---------------------------------------------------------------------------
 
 
-def start_run(source: str, url: str = "") -> int:
+def start_run(source: str, url: str = "", query_name: str = "") -> int:
     with get_db() as conn:
         cur = conn.execute(
-            "INSERT INTO runs (source, url, status, started_at) VALUES (?, ?, 'running', ?)",
-            (source, url, now_str()),
+            "INSERT INTO runs (source, url, query_name, status, started_at) VALUES (?, ?, ?, 'running', ?)",
+            (source, url, query_name, now_str()),
         )
         return cur.lastrowid
 

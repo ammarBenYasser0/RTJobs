@@ -196,10 +196,20 @@ def _extract_jobs(html: str, seen_ids: set, base_url: str = _BASE_URL) -> tuple[
 class IndeedJobSpider(Spider):
     name = "indeed_job_spider"
 
-    def __init__(self, selectors: dict, cdp_url: str, url: str, seen_ids: set | None = None, *args, **kwargs):
+    def __init__(
+        self,
+        selectors: dict,
+        cdp_url: str,
+        url: str,
+        seen_ids: set | None = None,
+        query_name: str = "",
+        *args,
+        **kwargs,
+    ):
         self.sel = selectors  # unused — data comes from JSON blobs, kept for parity
         self.cdp_url = cdp_url
         self.url = url
+        self.query_name = query_name
         self.seen_ids = seen_ids if seen_ids is not None else db.load_seen_ids("indeed")
 
         self._page_jobs: list[dict] = []
@@ -252,6 +262,10 @@ class IndeedJobSpider(Spider):
         base_url = f"{parts.scheme}://{parts.netloc}" if parts.netloc else _BASE_URL
 
         jobs, seen, blob_missing = _extract_jobs(html, self.seen_ids, base_url=base_url)
+        for job in jobs:
+            job.setdefault("extra", {})["search_url"] = self.url
+            if self.query_name:
+                job["extra"]["query_name"] = self.query_name
         self._page_jobs = jobs
         for job in jobs:
             self.seen_ids.add(job["external_id"])
@@ -280,9 +294,21 @@ class IndeedJobSpider(Spider):
                 print(f"[indeed] Notified {sent} job(s)")
 
 
-def scrape(selectors: dict, cdp_url: str, url: str, seen_ids: set | None = None) -> dict:
+def scrape(
+    selectors: dict,
+    cdp_url: str,
+    url: str,
+    seen_ids: set | None = None,
+    query_name: str = "",
+) -> dict:
     """Run the spider and return results including incremental counts."""
-    spider = IndeedJobSpider(selectors=selectors, cdp_url=cdp_url, url=url, seen_ids=seen_ids)
+    spider = IndeedJobSpider(
+        selectors=selectors,
+        cdp_url=cdp_url,
+        url=url,
+        seen_ids=seen_ids,
+        query_name=query_name,
+    )
     result = spider.start()
     items = list(result.items)
     print(

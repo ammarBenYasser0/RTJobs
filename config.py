@@ -8,38 +8,102 @@ import os
 
 from dotenv import load_dotenv
 
+from typing import NamedTuple
+
 load_dotenv()
 
 
-def _parse_url_list(val: str | list | None, *defaults: str | list[str]) -> list[str]:
-    """Accept a plain URL string, a JSON list of URLs from env, or variable default URLs.
-    Single-string values (existing .env files) are returned as a one-element list.
+class SearchQuery(NamedTuple):
+    url: str
+    name: str = ""
+
+
+def _parse_search_queries(
+    val: str | list | None, *defaults: str | dict | SearchQuery | list
+) -> list[SearchQuery]:
+    """Accept a plain URL string, a JSON list of URLs, or a JSON list of objects
+    `{"url": "...", "name": "..."}` from env, or variable defaults.
     """
     raw = (val or "").strip() if isinstance(val, str) else ""
     if raw:
-        candidates = [raw]
+        candidates = []
         if (raw.startswith("'") and raw.endswith("'")) or (raw.startswith('"') and raw.endswith('"')):
             candidates.append(raw[1:-1].strip())
+        candidates.append(raw)
         for c in candidates:
             try:
                 parsed = json.loads(c)
                 if isinstance(parsed, list):
-                    return [str(u).strip() for u in parsed if str(u).strip()]
+                    res: list[SearchQuery] = []
+                    for item in parsed:
+                        if isinstance(item, dict):
+                            u = str(item.get("url") or "").strip()
+                            n = str(item.get("name") or "").strip()
+                            if u:
+                                res.append(SearchQuery(url=u, name=n))
+                        elif isinstance(item, str) and item.strip():
+                            res.append(SearchQuery(url=item.strip(), name=""))
+                    return res
+                if isinstance(parsed, dict):
+                    u = str(parsed.get("url") or "").strip()
+                    n = str(parsed.get("name") or "").strip()
+                    if u:
+                        return [SearchQuery(url=u, name=n)]
                 if isinstance(parsed, str) and parsed.strip():
-                    return [parsed.strip()]
+                    stripped_p = parsed.strip()
+                    if stripped_p.startswith(("[", "{")):
+                        try:
+                            inner = json.loads(stripped_p)
+                            if isinstance(inner, list):
+                                res = []
+                                for item in inner:
+                                    if isinstance(item, dict):
+                                        u = str(item.get("url") or "").strip()
+                                        n = str(item.get("name") or "").strip()
+                                        if u:
+                                            res.append(SearchQuery(url=u, name=n))
+                                    elif isinstance(item, str) and item.strip():
+                                        res.append(SearchQuery(url=item.strip(), name=""))
+                                return res
+                            if isinstance(inner, dict):
+                                u = str(inner.get("url") or "").strip()
+                                n = str(inner.get("name") or "").strip()
+                                if u:
+                                    return [SearchQuery(url=u, name=n)]
+                        except (ValueError, TypeError):
+                            pass
+                    return [SearchQuery(url=stripped_p, name="")]
             except (ValueError, TypeError):
                 pass
-        return [raw]
+        return [SearchQuery(url=raw, name="")]
 
-    results: list[str] = []
+    results: list[SearchQuery] = []
     for d in defaults:
         if isinstance(d, (list, tuple)):
             for item in d:
-                if str(item).strip():
-                    results.append(str(item).strip())
+                if isinstance(item, SearchQuery):
+                    results.append(item)
+                elif isinstance(item, dict):
+                    u = str(item.get("url") or "").strip()
+                    n = str(item.get("name") or "").strip()
+                    if u:
+                        results.append(SearchQuery(url=u, name=n))
+                elif isinstance(item, str) and item.strip():
+                    results.append(SearchQuery(url=item.strip(), name=""))
+        elif isinstance(d, SearchQuery):
+            results.append(d)
+        elif isinstance(d, dict):
+            u = str(d.get("url") or "").strip()
+            n = str(d.get("name") or "").strip()
+            if u:
+                results.append(SearchQuery(url=u, name=n))
         elif isinstance(d, str) and d.strip():
-            results.append(d.strip())
+            results.append(SearchQuery(url=d.strip(), name=""))
     return results
+
+
+# Backward compatibility alias
+_parse_url_list = _parse_search_queries
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -69,7 +133,7 @@ KILL_CHROME_ON_START = os.environ.get("KILL_CHROME_ON_START", "false").lower() =
 # LinkedIn
 # ---------------------------------------------------------------------------
 LINKEDIN_ENABLED = os.environ.get("LINKEDIN_ENABLED", "true").lower() == "true"
-LINKEDIN_SEARCH_URLS = _parse_url_list(
+LINKEDIN_SEARCH_URLS = _parse_search_queries(
     os.environ.get("LINKEDIN_SEARCH_URLS") or os.environ.get("LINKEDIN_SEARCH_URL")
 )
 # Landing page for login: already-logged-in sessions get redirected to the
@@ -86,7 +150,7 @@ CHECKPOINT_WAIT_SECONDS = int(os.environ.get("CHECKPOINT_WAIT_SECONDS", "600"))
 # Wuzzuf
 # ---------------------------------------------------------------------------
 WUZZUF_ENABLED = os.environ.get("WUZZUF_ENABLED", "true").lower() == "true"
-WUZZUF_SEARCH_URLS = _parse_url_list(
+WUZZUF_SEARCH_URLS = _parse_search_queries(
     os.environ.get("WUZZUF_SEARCH_URLS") or os.environ.get("WUZZUF_SEARCH_URL")
 )
 WUZZUF_PROFILE_DIR = os.path.abspath(
@@ -98,7 +162,7 @@ WUZZUF_PROFILE_DIR = os.path.abspath(
 # ---------------------------------------------------------------------------
 # Disabled by default until the board is verified live (see INDEED.md).
 INDEED_ENABLED = os.environ.get("INDEED_ENABLED", "false").lower() == "true"
-INDEED_SEARCH_URLS = _parse_url_list(
+INDEED_SEARCH_URLS = _parse_search_queries(
     os.environ.get("INDEED_SEARCH_URLS") or os.environ.get("INDEED_SEARCH_URL")
 )
 INDEED_PROFILE_DIR = os.path.abspath(
@@ -109,7 +173,7 @@ INDEED_PROFILE_DIR = os.path.abspath(
 # Workable
 # ---------------------------------------------------------------------------
 WORKABLE_ENABLED = os.environ.get("WORKABLE_ENABLED", "false").lower() == "true"
-WORKABLE_SEARCH_URLS = _parse_url_list(
+WORKABLE_SEARCH_URLS = _parse_search_queries(
     os.environ.get("WORKABLE_SEARCH_URLS") or os.environ.get("WORKABLE_SEARCH_URL")
 )
 WORKABLE_PROFILE_DIR = os.path.abspath(
@@ -120,7 +184,7 @@ WORKABLE_PROFILE_DIR = os.path.abspath(
 # Tanqeeb
 # ---------------------------------------------------------------------------
 TANQEEB_ENABLED = os.environ.get("TANQEEB_ENABLED", "false").lower() == "true"
-TANQEEB_SEARCH_URLS = _parse_url_list(
+TANQEEB_SEARCH_URLS = _parse_search_queries(
     os.environ.get("TANQEEB_SEARCH_URLS") or os.environ.get("TANQEEB_SEARCH_URL")
 )
 TANQEEB_PROFILE_DIR = os.path.abspath(

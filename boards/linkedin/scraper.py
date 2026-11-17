@@ -51,10 +51,20 @@ def _text(sel: Selector, css: str, separator: str = "") -> str:
 class LinkedInJobSpider(Spider):
     name = "linkedin_job_spider"
 
-    def __init__(self, selectors: dict, cdp_url: str, url: str, seen_ids: set | None = None, *args, **kwargs):
+    def __init__(
+        self,
+        selectors: dict,
+        cdp_url: str,
+        url: str,
+        seen_ids: set | None = None,
+        query_name: str = "",
+        *args,
+        **kwargs,
+    ):
         self.sel = selectors
         self.cdp_url = cdp_url
         self.url = url
+        self.query_name = query_name
         self.seen_ids = seen_ids if seen_ids is not None else db.load_seen_ids("linkedin")
 
         self._page_jobs: list[dict] = []
@@ -177,7 +187,10 @@ class LinkedInJobSpider(Spider):
                 "posted_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
                 "description": title,
                 "link": f"https://www.linkedin.com/jobs/view/{job_id}/",
-                "extra": {},
+                "extra": {
+                    "search_url": self.url,
+                    "query_name": self.query_name,
+                },
                 "scraped_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
             }
         except Exception as e:
@@ -230,9 +243,21 @@ class LinkedInJobSpider(Spider):
         )
 
 
-def scrape(selectors: dict, cdp_url: str, url: str, seen_ids: set | None = None) -> dict:
+def scrape(
+    selectors: dict,
+    cdp_url: str,
+    url: str,
+    seen_ids: set | None = None,
+    query_name: str = "",
+) -> dict:
     """Run the spider. Returns {'items': [...], 'login_redirect': bool, 'new_count': int, 'blocked_names': list}."""
-    spider = LinkedInJobSpider(selectors=selectors, cdp_url=cdp_url, url=url, seen_ids=seen_ids)
+    spider = LinkedInJobSpider(
+        selectors=selectors,
+        cdp_url=cdp_url,
+        url=url,
+        seen_ids=seen_ids,
+        query_name=query_name,
+    )
     result = spider.start()
     items = list(result.items)
     print(
