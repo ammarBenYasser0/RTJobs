@@ -27,6 +27,7 @@ services:
       - indeed_profile:/app/indeedprofile
       - workable_profile:/app/workableprofile
       - tanqeeb_profile:/app/tanqeebprofile
+      - naukrigulf_profile:/app/naukrigulfprofile
       - scraper_data:/data
       - ./markup:/data/markup
     command: ["xvfb-run", "-a", "python", "main.py"]
@@ -55,4 +56,5 @@ volumes:
   indeed_profile:
   workable_profile:
   tanqeeb_profile:
+  naukrigulf_profile:
   scraper_data:

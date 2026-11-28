@@ -261,85 +261,62 @@ def cdp_url_for(port: int) -> str:
 _PATCH_INSTALLED = False
 
 
-def install_cdp_default_context_patch() -> None:
-    """Make scrapling sessions connected via cdp_url reuse the browser's
-    default (persistent profile) context.
+# Cap for scrapling's post-click network-idle wait in _cloudflare_solver.
+_CF_CLICK_IDLE_MS = 10_000
 
-    scrapling's own cdp_url path calls browser.new_context(), which is
-    isolated from the profile's cookies — that would silently drop the
-    LinkedIn login session / Wuzzuf cf_clearance cookie on every run.
-    (Verified: cookies added in the default context survive reconnects;
-    new_context() ones don't.) We replace the cdp branch of start() and
-    grab browser.contexts[0] straight after connect_over_cdp — that's the
-    profile's default context. (Careful: AFTER a new_context() call the
-    list gets reordered and index 0 is the isolated one.) Idempotent.
+
+class _SolverView:
+    """Wrap a session so scrapling's Cloudflare solver caps untimed
+    `_wait_for_networkidle` calls at _CF_CLICK_IDLE_MS instead of the page
+    default (120s on pages like Indeed that never go network-idle).
     """
-    global _PATCH_INSTALLED
-    if _PATCH_INSTALLED:
+
+    def __init__(self, session):
+        self._session = session
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+    def _wait_for_networkidle(self, page, timeout=None):
+        return self._session._wait_for_networkidle(
+            page, timeout=_CF_CLICK_IDLE_MS if timeout is None else timeout
+        )
+
+
+def install_cloudflare_fast_path() -> None:
+    """Cap scrapling's Cloudflare solver post-click network-idle wait at 10s.
+
+    After clicking the Turnstile checkbox, scrapling calls
+    `_wait_for_networkidle(page)` with no timeout, falling back to the 120s
+    page timeout per attempt on sites that never go network-idle (e.g. Indeed).
+    Idempotent.
+    """
+    from scrapling.engines._browsers._stealth import AsyncStealthySession, StealthySession
+
+    if getattr(StealthySession, "_rtjobs_cf_fast_path", False):
         return
 
-    from playwright.async_api import async_playwright
-    from playwright.sync_api import sync_playwright
+    sync_solver = StealthySession._cloudflare_solver
+    async_solver = AsyncStealthySession._cloudflare_solver
 
-    from scrapling.fetchers import AsyncStealthySession, StealthySession
+    def solver(self, page, _attempts: int = 0):
+        return sync_solver(_SolverView(self), page, _attempts)
 
-    orig_sync_start = StealthySession.start
+    async def async_solver_fast(self, page, _attempts: int = 0):
+        return await async_solver(_SolverView(self), page, _attempts)
 
-    def sync_start(self):
-        if not getattr(self._config, "cdp_url", None):
-            return orig_sync_start(self)
-        if self.playwright:
-            raise RuntimeError("Session has been already started")
-        self.playwright = sync_playwright().start()
-        try:
-            self.browser = self.playwright.chromium.connect_over_cdp(
-                endpoint_url=self._config.cdp_url
-            )
-            if not self._config.proxy_rotator:
-                assert self.browser is not None
-                if not self.browser.contexts:
-                    raise RuntimeError(
-                        "CDP-connected browser has no default context"
-                    )
-                self.context = self._initialize_context(
-                    self._config, self.browser.contexts[0]
-                )
-            self._is_alive = True
-        except Exception:
-            self.playwright.stop()
-            self.playwright = None
-            raise
+    StealthySession._cloudflare_solver = solver
+    AsyncStealthySession._cloudflare_solver = async_solver_fast
+    StealthySession._rtjobs_cf_fast_path = True
 
-    StealthySession.start = sync_start
 
-    orig_async_start = AsyncStealthySession.start
+def install_cdp_default_context_patch() -> None:
+    """No-op kept for backwards compatibility.
 
-    async def async_start(self):
-        if not getattr(self._config, "cdp_url", None):
-            return await orig_async_start(self)
-        if self.playwright:
-            raise RuntimeError("Session has been already started")
-        self.playwright = await async_playwright().start()
-        try:
-            self.browser = await self.playwright.chromium.connect_over_cdp(
-                endpoint_url=self._config.cdp_url
-            )
-            if not self._config.proxy_rotator:
-                assert self.browser is not None
-                if not self.browser.contexts:
-                    raise RuntimeError(
-                        "CDP-connected browser has no default context"
-                    )
-                self.context = await self._initialize_context(
-                    self._config, self.browser.contexts[0]
-                )
-            self._is_alive = True
-        except Exception:
-            await self.playwright.stop()
-            self.playwright = None
-            raise
-
-    AsyncStealthySession.start = async_start
-
+    scrapling >= 0.5 natively supports reusing the browser's default
+    (persistent profile) context via RemoteSession(..., new_context=False)
+    and AsyncRemoteSession(..., new_context=False).
+    """
+    global _PATCH_INSTALLED
     _PATCH_INSTALLED = True
 

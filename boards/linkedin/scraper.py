@@ -24,7 +24,7 @@ import time
 from datetime import datetime
 from urllib.parse import parse_qs, quote, urlsplit
 
-from scrapling.fetchers import AsyncStealthySession
+from scrapling.fetchers import AsyncRemoteSession
 from scrapling.spiders import Request, Response, Spider
 
 from core import blocklist, db, markup, telegram
@@ -238,8 +238,9 @@ class LinkedInJobSpider(Spider):
     def configure_sessions(self, manager):
         manager.add(
             "stealth",
-            AsyncStealthySession(
+            AsyncRemoteSession(
                 cdp_url=self.cdp_url,
+                new_context=False,
                 # disable_resources=False: page.route() disables Chrome's HTTP cache.
                 disable_resources=False,
                 timeout=30_000,

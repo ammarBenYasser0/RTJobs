@@ -9,7 +9,7 @@ spider both connect to that same Chrome over cdp_url and reuse its default
 
 import signal
 
-from scrapling.fetchers import StealthySession
+from scrapling.fetchers import RemoteSession
 
 from boards.base import JobBoard
 from boards.linkedin import login, scraper
@@ -32,17 +32,8 @@ from core.browser import (
 )
 
 def _timeout_handler(signum, frame):
-    print("[linkedin] Hard timeout (5m) reached — terminating process to avoid container hang.")
-    try:
-        from core import telegram
-        telegram.notify_failure(
-            "LinkedIn run timed out",
-            "The LinkedIn scraper exceeded the 5-minute timeout and was forcefully terminated to prevent hanging.",
-        )
-    except Exception:
-        pass
-    import os
-    os._exit(1)
+    print("[linkedin] Timeout (5m) reached — aborting this URL.")
+    raise TimeoutError("LinkedIn URL scrape exceeded the 5-minute timeout.")
 
 install_cdp_default_context_patch()
 
@@ -98,8 +89,9 @@ class LinkedInBoard(JobBoard):
             outcome["ok"] = login.ensure_logged_in(page, self.selectors)
 
         try:
-            with StealthySession(
+            with RemoteSession(
                 cdp_url=cdp,
+                new_context=False,
                 disable_resources=False,
                 timeout=30_000,
                 page_setup=patch_no_load_wait,
@@ -161,9 +153,9 @@ class LinkedInBoard(JobBoard):
                     db.finish_run(run_id, "ok", jobs_found=new_count)
 
                 except Exception as e:
-                    print(f"[linkedin] Error scraping URL {url}: {e}")
+                    print(f"[linkedin] Error scraping URL {url_str}: {e}")
                     db.finish_run(run_id, "error", error=str(e))
-                    telegram.notify_failure("LinkedIn URL failed", f"URL: {url}\nError: {e}")
+                    telegram.notify_failure("LinkedIn URL failed", f"URL: {url_str}\nError: {e}")
                 finally:
                     if hasattr(signal, "SIGALRM"):
                         signal.alarm(0)

@@ -16,24 +16,17 @@ from core import db, telegram
 from core.browser import (
     cdp_url_for,
     install_cdp_default_context_patch,
+    install_cloudflare_fast_path,
     launch_cdp_chrome,
     stop_chrome,
 )
 
 def _timeout_handler(signum, frame):
-    print("[wuzzuf] Hard timeout (5m) reached — terminating process to avoid container hang.")
-    try:
-        from core import telegram
-        telegram.notify_failure(
-            "Wuzzuf run timed out",
-            "The Wuzzuf scraper exceeded the 5-minute timeout and was forcefully terminated to prevent hanging.",
-        )
-    except Exception:
-        pass
-    import os
-    os._exit(1)
+    print("[wuzzuf] Timeout (5m) reached — aborting this URL.")
+    raise TimeoutError("Wuzzuf URL scrape exceeded the 5-minute timeout.")
 
 install_cdp_default_context_patch()
+install_cloudflare_fast_path()
 
 
 class WuzzufBoard(JobBoard):
@@ -87,9 +80,9 @@ class WuzzufBoard(JobBoard):
                     db.finish_run(run_id, "ok", jobs_found=new_count)
 
                 except Exception as e:
-                    print(f"[wuzzuf] Error scraping URL {url}: {e}")
+                    print(f"[wuzzuf] Error scraping URL {url_str}: {e}")
                     db.finish_run(run_id, "error", error=str(e))
-                    telegram.notify_failure("Wuzzuf URL failed", f"URL: {url}\nError: {e}")
+                    telegram.notify_failure("Wuzzuf URL failed", f"URL: {url_str}\nError: {e}")
                 finally:
                     if hasattr(signal, "SIGALRM"):
                         signal.alarm(0)

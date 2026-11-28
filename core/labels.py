@@ -22,6 +22,7 @@ SOURCE_NAMES = {
     "indeed": "Indeed",
     "workable": "Workable",
     "tanqeeb": "Tanqeeb",
+    "naukrigulf": "NaukriGulf",
 }
 
 

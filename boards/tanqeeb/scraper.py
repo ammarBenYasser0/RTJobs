@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from urllib.parse import urljoin, urlsplit
 
 from scrapling import Selector
-from scrapling.fetchers import AsyncStealthySession
+from scrapling.fetchers import AsyncRemoteSession
 from scrapling.spiders import Request, Response, Spider
 
 from core import blocklist, db, markup, telegram
@@ -228,8 +228,9 @@ class TanqeebJobSpider(Spider):
     def configure_sessions(self, manager):
         manager.add(
             "stealth",
-            AsyncStealthySession(
+            AsyncRemoteSession(
                 cdp_url=self.cdp_url,
+                new_context=False,
                 solve_cloudflare=False,
                 timeout=120_000,
                 page_setup=patch_no_load_wait,

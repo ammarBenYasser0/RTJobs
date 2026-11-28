@@ -34,6 +34,7 @@ except ImportError:
             'indeed': 'Indeed',
             'workable': 'Workable',
             'tanqeeb': 'Tanqeeb',
+            'naukrigulf': 'NaukriGulf',
         }
         source_name = source_map.get(source.lower(), source.title())
         if query_name and str(query_name).strip():

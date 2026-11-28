@@ -7,6 +7,7 @@ from boards.wuzzuf import WuzzufBoard
 from boards.indeed import IndeedBoard
 from boards.workable import WorkableBoard
 from boards.tanqeeb import TanqeebBoard
+from boards.naukrigulf import NaukriGulfBoard
 from core import db, login_state
 
 BOARDS = [
@@ -15,6 +16,7 @@ BOARDS = [
     IndeedBoard,
     WorkableBoard,
     TanqeebBoard,
+    NaukriGulfBoard,
 ]
 
 

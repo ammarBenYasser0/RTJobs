@@ -192,6 +192,17 @@ TANQEEB_PROFILE_DIR = os.path.abspath(
 )
 
 # ---------------------------------------------------------------------------
+# NaukriGulf
+# ---------------------------------------------------------------------------
+NAUKRIGULF_ENABLED = os.environ.get("NAUKRIGULF_ENABLED", "false").lower() == "true"
+NAUKRIGULF_SEARCH_URLS = _parse_search_queries(
+    os.environ.get("NAUKRIGULF_SEARCH_URLS") or os.environ.get("NAUKRIGULF_SEARCH_URL")
+)
+NAUKRIGULF_PROFILE_DIR = os.path.abspath(
+    os.environ.get("NAUKRIGULF_PROFILE_DIR", "./naukrigulfprofile")
+)
+
+# ---------------------------------------------------------------------------
 # Telegram
 # ---------------------------------------------------------------------------
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]

@@ -25,19 +25,8 @@ from core.browser import (
 
 
 def _timeout_handler(signum, frame):
-    print("[tanqeeb] Hard timeout (5m) reached — terminating process to avoid container hang.")
-    try:
-        from core import telegram
-
-        telegram.notify_failure(
-            "Tanqeeb run timed out",
-            "The Tanqeeb scraper exceeded the 5-minute timeout and was forcefully terminated to prevent hanging.",
-        )
-    except Exception:
-        pass
-    import os
-
-    os._exit(1)
+    print("[tanqeeb] Timeout (5m) reached — aborting this URL.")
+    raise TimeoutError("Tanqeeb URL scrape exceeded the 5-minute timeout.")
 
 
 install_cdp_default_context_patch()
@@ -93,9 +82,9 @@ class TanqeebBoard(JobBoard):
                     db.finish_run(run_id, "ok", jobs_found=new_count)
 
                 except Exception as e:
-                    print(f"[tanqeeb] Error scraping URL {url}: {e}")
+                    print(f"[tanqeeb] Error scraping URL {url_str}: {e}")
                     db.finish_run(run_id, "error", error=str(e))
-                    telegram.notify_failure("Tanqeeb URL failed", f"URL: {url}\nError: {e}")
+                    telegram.notify_failure("Tanqeeb URL failed", f"URL: {url_str}\nError: {e}")
                 finally:
                     if hasattr(signal, "SIGALRM"):
                         signal.alarm(0)
